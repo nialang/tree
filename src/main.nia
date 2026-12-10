@@ -2,13 +2,12 @@
 
 using std::io;
 using std::mem;
+using std::package;
 using std::process;
 using std::result;
 using tree::options;
 using tree::options::{Options, ParseError};
 using tree::walk::{WalkError, Walker};
-
-static version = b"tree 0.1.0, written in Nia\n";
 static currentDir = b".";
 
 /// Exit statuses, as `ls` uses them: 1 for a minor problem, a directory
@@ -45,7 +44,7 @@ pub fun main(init: process::Init) process::ExitCode!() {
     let config = match command {
         .Run(config) => config,
         .Help => return printStatic(options::usage),
-        .Version => return printStatic(version),
+        .Version => return printVersion(),
     };
     if roots.isEmpty() {
         roots.push(allocator, currentDir).?;
@@ -108,6 +107,17 @@ fun printStatic(text: &[u8]) process::ExitCode!() {
     let mut buffer: [u8; 1024];
     let mut stdout = io::FileWriter::stdout(&mut buffer[..]);
     stdout.writeAll(text).mapError(\_ -> process::ExitCode(minorStatus)).?;
+    stdout.flush().mapError(\_ -> process::ExitCode(minorStatus))
+}
+
+/// Prints the program version read from nia.toml at compile time.
+fun printVersion() process::ExitCode!() {
+    const pkg = package::currentPackage();
+    let mut buffer: [u8; 1024];
+    let mut stdout = io::FileWriter::stdout(&mut buffer[..]);
+    stdout.writeAll(b"tree ").mapError(\_ -> process::ExitCode(minorStatus)).?;
+    stdout.writeAll(pkg.version()).mapError(\_ -> process::ExitCode(minorStatus)).?;
+    stdout.writeAll(b", written in Nia\n").mapError(\_ -> process::ExitCode(minorStatus)).?;
     stdout.flush().mapError(\_ -> process::ExitCode(minorStatus))
 }
 
