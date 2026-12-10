@@ -1,0 +1,335 @@
+// .gitignore rules for the walk, stacked by directory.
+//
+// When the walker enters a directory it pushes that directory's .gitignore
+// rules onto a shared stack; when it leaves, it pops them off. Rules from
+// every open ancestor directory are therefore visible at any depth, as git
+// itself reads them.
+//
+// A name is tested against the deepest directory's rules first; within a
+// file, the last matching line wins. A line beginning with `!` negates:
+// it keeps an entry that an earlier line hid. The pattern language follows
+// git's gitignore(5): `*`, `?`, and `[...]` within one path component,
+// `**` spanning components, a leading `/` (or any `/` inside the pattern)
+// anchoring to the file's directory, a trailing `/` matching directories
+// only, and `#` comments.
+
+using std::error;
+using std::mem;
+using root::glob;
+
+/// One rule from a .gitignore file.
+struct Rule {
+    /// The pattern began with `!`: a match keeps rather than hides.
+    negated: bool,
+    /// The pattern ended with `/`: only directories match.
+    dirOnly: bool,
+    /// Whether the pattern is relative to its file's directory, not a bare
+    /// name that may appear at any depth.
+    anchored: bool,
+    /// Byte range in the arena.
+    start: usize,
+    len: usize,
+}
+
+/// The index of one directory's rules in the stack.
+struct Level {
+    /// The first rule belonging to this directory.
+    ruleStart: usize,
+    /// The arena offset to restore on pop.
+    arenaStart: usize,
+    /// The length of the walker's printed path at the time the walker
+    /// entered this directory; a rule's match is relative to this prefix.
+    displayMark: usize,
+}
+
+/// The .gitignore rules of every open ancestor directory, innermost last.
+pub struct Ignores {
+    /// Pattern bytes for every rule, appended per directory.
+    arena: std::ArrayList[u8],
+    rules: std::ArrayList[Rule],
+    levels: std::ArrayList[Level],
+}
+
+extend Ignores {
+    pub fun init() Ignores {
+        .{ arena: .init(), rules: .init(), levels: .init() }
+    }
+
+    pub fun deinit(&mut self, allocator: &mut mem::Allocator) mem::Error!() {
+        let mut cleanup: error::CleanupAccumulator[mem::Error] = .init();
+        cleanup.attempt(self.arena.deinit(allocator));
+        cleanup.attempt(self.rules.deinit(allocator));
+        cleanup.attempt(self.levels.deinit(allocator));
+        cleanup.finish()
+    }
+
+    /// Pushes one directory's .gitignore `text`, anchored at the directory
+    /// whose printed path ends at `display[0..displayMark]`.
+    pub fun push(
+        &mut self,
+        text: &[u8],
+        displayMark: usize,
+        allocator: &mut mem::Allocator,
+    ) mem::Error!() {
+        let ruleStart = self.rules.len();
+        let arenaStart = self.arena.len();
+        let mut at: usize = 0;
+        while at <= text.len() {
+            // Find the end of the current line.
+            let mut end = at;
+            while end < text.len() and text[end] != b'\n' {
+                end += 1;
+            }
+            let mut line = &text[at..end];
+            // Strip a trailing CR from CRLF files.
+            if line.len() > 0 and line[line.len() - 1] == b'\r' {
+                line = &line[0..(line.len() - 1)];
+            }
+            self.addLine(line, allocator).?;
+            at = end + 1;
+        }
+        self.levels.push(allocator, .{ ruleStart, arenaStart, displayMark })
+    }
+
+    /// Pops the deepest directory's rules; a no-op when the stack is empty.
+    pub fun pop(&mut self) () {
+        if self.levels.len() == 0 {
+            return;
+        }
+        let top = self.levels.len() - 1;
+        let level = self.levels.asSlice()[top];
+        self.rules.truncate(level.ruleStart);
+        self.arena.truncate(level.arenaStart);
+        self.levels.truncate(top);
+    }
+
+    /// Whether the entry named `name` under the directory printed as
+    /// `display` is hidden by any stacked rule. `isDir` follows symlinks.
+    pub fun ignores(&self, name: &[u8], isDir: bool, display: &[u8]) bool {
+        let levels = self.levels.asSlice();
+        let rules = self.rules.asSlice();
+        // Check levels from innermost to outermost; within a level, last
+        // rule wins (last-line-wins git semantics).
+        let mut levelIdx = levels.len();
+        while levelIdx > 0 {
+            levelIdx -= 1;
+            let level = levels[levelIdx];
+            let ruleEnd = if levelIdx + 1 < levels.len() {
+                levels[levelIdx + 1].ruleStart
+            } else {
+                rules.len()
+            };
+            let mut ruleIdx = ruleEnd;
+            while ruleIdx > level.ruleStart {
+                ruleIdx -= 1;
+                let rule = rules[ruleIdx];
+                if rule.dirOnly and not isDir {
+                    continue;
+                }
+                if self.ruleMatches(&rule, display, level.displayMark, name) {
+                    return not rule.negated;
+                }
+            }
+        }
+        false
+    }
+
+    /// Parses `line` and appends a rule; blank lines and comments are
+    /// silently skipped.
+    fun addLine(&mut self, line: &[u8], allocator: &mut mem::Allocator) mem::Error!() {
+        // Strip unescaped trailing spaces.
+        let mut end = line.len();
+        while end > 0 and line[end - 1] == b' ' {
+            if end >= 2 and line[end - 2] == b'\\' {
+                break;
+            }
+            end -= 1;
+        }
+        let mut text = &line[0..end];
+        // Skip blank lines and comments.
+        if text.len() == 0 or text[0] == b'#' {
+            return !();
+        }
+        let negated = text[0] == b'!';
+        if negated {
+            text = &text[1..];
+        }
+        // A leading `!` on its own after stripping is not a valid rule.
+        if text.len() == 0 {
+            return !();
+        }
+        let mut dirOnly = false;
+        if text[text.len() - 1] == b'/' {
+            dirOnly = true;
+            text = &text[0..(text.len() - 1)];
+            if text.len() == 0 {
+                return !();
+            }
+        }
+        // A leading `/` anchors the pattern to its own directory.
+        // Any interior `/`, or a leading `**/`, means the same.
+        let mut anchored = false;
+        if text[0] == b'/' {
+            anchored = true;
+            text = &text[1..];
+        } else if text.len() >= 3 and text[0] == b'*' and text[1] == b'*' and text[2] == b'/' {
+            // `**/name` matches at any depth, same as a bare name.
+            text = &text[3..];
+        } else {
+            for index in 0..text.len() {
+                if text[index] == b'/' {
+                    anchored = true;
+                }
+            }
+        }
+        if text.len() == 0 {
+            return !();
+        }
+        // The existing glob engine uses `|` as alternatives separator.
+        // Gitignore has no such syntax, so we escape every `|` in the
+        // pattern so it is treated literally.
+        let start = self.arena.len();
+        let mut escaped = false;
+        for index in 0..text.len() {
+            let byte = text[index];
+            if byte == b'|' and not escaped {
+                self.arena.push(allocator, b'\\').?;
+                self.arena.push(allocator, b'|').?;
+            } else {
+                self.arena.push(allocator, byte).?;
+            }
+            escaped = byte == b'\\' and not escaped;
+        }
+        self.rules.push(allocator, .{
+            negated,
+            dirOnly,
+            anchored,
+            start,
+            len: self.arena.len() - start,
+        })
+    }
+
+    /// Whether `rule`, anchored at `display[0..mark]`, matches `name`
+    /// inside the directory printed as `display`.
+    fun ruleMatches(&self, rule: &Rule, display: &[u8], mark: usize, name: &[u8]) bool {
+        let arena = self.arena.asSlice();
+        let pattern = &arena[rule.start..(rule.start + rule.len)];
+        // Relative path below the rule's directory, without a leading
+        // separator.
+        let rel = if mark < display.len() {
+            let r = &display[mark..];
+            let mut s: usize = 0;
+            while s < r.len() and (r[s] == b'/' or r[s] == b'\\') {
+                s += 1;
+            }
+            &r[s..]
+        } else {
+            &display[0..0]
+        };
+        if rule.anchored {
+            return matchFrom(pattern, 0, rel, name, 0);
+        }
+        // An unanchored pattern tries matching from every component depth.
+        let total = componentCount(rel) + 1;
+        let mut at: usize = 0;
+        while at < total {
+            if matchFrom(pattern, 0, rel, name, at) {
+                return true;
+            }
+            at += 1;
+        }
+        false
+    }
+}
+
+/// The `index`-th path component: `rel` splits at `/`/`\`, then `name`
+/// follows as the final component. Returns `null` past the end.
+fun nthComponent(rel: &[u8], name: &[u8], index: usize) ?&[u8] {
+    let mut at: usize = 0;
+    let mut seen: usize = 0;
+    while at < rel.len() {
+        while at < rel.len() and (rel[at] == b'/' or rel[at] == b'\\') {
+            at += 1;
+        }
+        if at >= rel.len() {
+            break;
+        }
+        let start = at;
+        while at < rel.len() and rel[at] != b'/' and rel[at] != b'\\' {
+            at += 1;
+        }
+        if seen == index {
+            return ?(&rel[start..at]);
+        }
+        seen += 1;
+    }
+    if seen == index { ?name } else { null }
+}
+
+/// How many components `rel` splits into, not counting `name`.
+fun componentCount(rel: &[u8]) usize {
+    let mut count: usize = 0;
+    let mut at: usize = 0;
+    while at < rel.len() {
+        while at < rel.len() and (rel[at] == b'/' or rel[at] == b'\\') {
+            at += 1;
+        }
+        if at >= rel.len() {
+            break;
+        }
+        count += 1;
+        while at < rel.len() and rel[at] != b'/' and rel[at] != b'\\' {
+            at += 1;
+        }
+    }
+    count
+}
+
+/// Whether the glob `pattern[pat..]`, read component by component at `/`,
+/// matches the path formed by `rel`'s components followed by `name`,
+/// starting at the `comp`-th component of that path. `**` spans any run
+/// of components.
+fun matchFrom(pattern: &[u8], pat: usize, rel: &[u8], name: &[u8], comp: usize) bool {
+    // Pattern fully consumed: the path must be consumed too.
+    if pat >= pattern.len() {
+        if nthComponent(rel, name, comp) is ?_ {
+            return false;
+        }
+        return true;
+    }
+    // Advance to the next `/` separator in the pattern.
+    let mut end = pat;
+    while end < pattern.len() and pattern[end] != b'/' {
+        end += 1;
+    }
+    let part = &pattern[pat..end];
+    let next = end + 1;
+    // `**` matches any number of path components.
+    if part.len() == 2 and part[0] == b'*' and part[1] == b'*' {
+        // A trailing `**` matches one or more remaining components.
+        if end >= pattern.len() {
+            if nthComponent(rel, name, comp) is ?_ {
+                return true;
+            }
+            return false;
+        }
+        let mut at = comp;
+        loop {
+            if matchFrom(pattern, next, rel, name, at) {
+                return true;
+            }
+            if nthComponent(rel, name, at) is ?_ {
+                at += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    // Single-component match.
+    if nthComponent(rel, name, comp) is ?bytes {
+        if glob::matches(part, bytes, false) {
+            return matchFrom(pattern, next, rel, name, comp + 1);
+        }
+    }
+    false
+}

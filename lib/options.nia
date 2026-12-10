@@ -33,6 +33,8 @@ pub struct Options {
     sorted: bool,
     reverse: bool,
     dirsFirst: bool,
+    /// Read each directory's .gitignore and hide what it hides.
+    gitignore: bool,
     report: bool,
     charset: Charset,
 }
@@ -56,6 +58,7 @@ extend Options {
             sorted: true,
             reverse: false,
             dirsFirst: false,
+            gitignore: false,
             report: true,
             charset: .Utf8,
         }
@@ -218,6 +221,8 @@ fun parseLong(
         options.dirsFirst = true;
     } else if name.equals(b"ignore-case") {
         options.ignoreCase = true;
+    } else if name.equals(b"gitignore") {
+        options.gitignore = true;
     } else {
         return .UnknownOption(arg)!;
     }
@@ -286,6 +291,8 @@ pub static usage = b"usage: tree [options] [directory ...]\n"
     b"  -U            leave entries in directory order (fastest)\n"
     b"  -r            reverse the order\n"
     b"  --dirsfirst   list directories before files\n"
+    b"\n"
+    b"  --gitignore   hide entries matched by .gitignore files\n"
     b"\n"
     b"  --help        print this help\n"
     b"  --version     print the version\n";

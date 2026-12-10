@@ -21,6 +21,8 @@ tests
   limits the depth. `-P pattern` lists only the files a pattern matches and
   `-I pattern` leaves out the entries it matches; patterns use `*`, `?`,
   `[...]`, and `|` between alternatives, with `--ignore-case` available.
+  `--gitignore` reads each directory's `.gitignore` and hides the entries
+  it would hide under git.
 - **Printing.** `-f` prints full paths, `-i` drops the indentation lines, `-s`
   and `-h` print sizes in bytes or in a human-readable form, `-F` marks
   directories, symbolic links, FIFOs, and sockets, `-C` colours directories and
@@ -41,6 +43,7 @@ tests
 | `-F` on a symbolic link | always `@` | marked as what it points to, such as `/` for a directory |
 | Exit status | 2 when a directory was not listed | 1 for a minor problem (a directory below a root, or a write); 2 for a bad command line or a root that could not be listed, as `ls` does |
 | Hidden entries on Windows | not applicable | `-a` shows names that start with `.` and entries with the hidden attribute |
+| `.gitignore` | always read, entries hidden | hidden only when `--gitignore` is given; files above the walk root are not consulted |
 | Sorting | by the locale's collation | ASCII case-insensitive, ties broken by bytes, whatever the locale |
 
 ## Building

@@ -5,6 +5,7 @@
 
 pub module entry;
 pub module format;
+pub module gitignore;
 pub module glob;
 pub module list;
 pub module options;

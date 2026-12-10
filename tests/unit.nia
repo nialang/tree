@@ -435,9 +435,182 @@ fun walksOddRoots() test::Error!() {
     test::expect((&buffer[0..missingLen]).equals(b"build/unit-fixture/missing  [not found]\n"))
 }
 
+/// A tree of .gitignore files, like the fixture above but with ignore
+/// rules, lives under `build/ignore-fixture`, relative to the package
+/// root. The fixture is created with hidden entries already in place, so
+/// each run sees the same ignored state.
+static ignoreFixtureRoot = b"build/ignore-fixture";
+
+/// The files of the ignore fixture: paths and sizes. The .gitignore
+/// files are written by `createIgnoreFixture` with their content.
+fun eachIgnoreFile(visit: &Fun(&[char]) ()) () {
+    let files: [&[char]; 3] = [
+        "build/ignore-fixture/.gitignore",
+        "build/ignore-fixture/A/.gitignore",
+        "build/ignore-fixture/A/keep.log",
+    ];
+    for &path in &files[..] {
+        visit(path);
+    }
+}
+
+/// The directories of the ignore fixture, parents first.
+fun eachIgnoreDir(visit: &Fun(&[char]) ()) () {
+    let dirs: [&[char]; 3] = [
+        "build/ignore-fixture",
+        "build/ignore-fixture/A",
+        "build/ignore-fixture/ignored-dir",
+    ];
+    for &path in &dirs[..] {
+        visit(path);
+    }
+}
+
+static rootGitignore = b"ignored-dir/\n*.tmp\nA/*.log\n";
+static subGitignore = b"!keep.log\n";
+static keepLogContent = b"x";
+
+/// The content of one ignore-fixture file, as written by the creator.
+fun ignoreFileContent(path: &[char]) ?&[u8] {
+    if path.equals("build/ignore-fixture/.gitignore") {
+        ?(&rootGitignore[..])
+    } else if path.equals("build/ignore-fixture/A/.gitignore") {
+        ?(&subGitignore[..])
+    } else if path.equals("build/ignore-fixture/A/keep.log") {
+        ?(&keepLogContent[..])
+    } else {
+        null
+    }
+}
+
+/// Creates (or replaces) the ignore fixture.
+fun createIgnoreFixture() test::Error!() {
+    removeIgnoreFixture();
+    let cwd = Dir::cwd().?;
+    let mut failed = false;
+    eachIgnoreDir(\[&cwd, &mut failed] path -> {
+        if not createDir(cwd, path) {
+            failed.* = true;
+        }
+    });
+    eachIgnoreFile(\[&cwd, &mut failed] path -> {
+        if ignoreFileContent(path) is ?content {
+            if not writeFixtureFile(cwd, path, content) {
+                failed.* = true;
+            }
+        }
+    });
+    // The entries the rules should hide.
+    if not writeFixtureFile(
+        cwd,
+        "build/ignore-fixture/junk.tmp",
+        b"x",
+    ) or not writeFixtureFile(cwd, "build/ignore-fixture/A/other.log", b"x") {
+        failed = true;
+    }
+    test::expect(not failed)
+}
+
+/// Writes `content` to the fixture file `path` below `cwd`.
+fun writeFixtureFile(cwd: &Dir, path: &[char], content: &[u8]) bool {
+    let view = if RelativePathView::fromText(path) is !view { view } else {
+        return false;
+    };
+    let mut file = if cwd.createFile(view, CreateOptions::init()) is !file {
+        file
+    } else if cwd.openFile(view, OpenOptions::writeOnly()) is !file {
+        file
+    } else {
+        return false;
+    };
+    let mut buffer: [u8; 256] = [0; 256];
+    if file.writer(&mut buffer[..]) is !writer {
+        let mut w = writer;
+        _ = w.writeAll(content);
+        _ = w.flush();
+    }
+    _ = file.close();
+    true
+}
+
+/// Removes the ignore fixture; what is already gone is not an error.
+fun removeIgnoreFixture() () {
+    let cwd = if Dir::cwd() is !dir { dir } else {
+        return;
+    };
+    eachIgnoreFile(\[&cwd] path -> {
+        if RelativePathView::fromText(path) is !view {
+            _ = cwd.deleteFile(view);
+        }
+    });
+    if RelativePathView::fromText("build/ignore-fixture/junk.tmp") is !view {
+        _ = cwd.deleteFile(view);
+    }
+    if RelativePathView::fromText("build/ignore-fixture/A/other.log") is !view {
+        _ = cwd.deleteFile(view);
+    }
+    // Children before their parents.
+    let dirs: [&[char]; 3] = [
+        "build/ignore-fixture/ignored-dir",
+        "build/ignore-fixture/A",
+        "build/ignore-fixture",
+    ];
+    for &dir in &dirs[..] {
+        if RelativePathView::fromText(dir) is !view {
+            _ = cwd.deleteDir(view);
+        }
+    }
+}
+
+/// Whole walks with --gitignore: directory rules, name rules, paths
+/// below the root, and negation.
+fun gitignoreWalk() test::Error!() {
+    let mut page: mem::PageAllocator = .init();
+    let mut allocator: mem::GeneralPurposeAllocator = .init(page);
+    defer _ = allocator.deinit();
+
+    let mut buffer: [u8; 512] = [0; 512];
+    // Without the flag nothing is hidden: the rule files are ordinary
+    // entries starting with `.`, so `-a` shows them.
+    let (plainLen, plainListed) = walked(
+        [b"-a", b"--noreport", b"--charset=ascii"],
+        ignoreFixtureRoot,
+        &mut buffer[..],
+        allocator,
+    ).?;
+    test::expect(plainListed).?;
+    test::expect((&buffer[0..plainLen]).equals(
+        b"build/ignore-fixture\n"
+            b"|-- .gitignore\n"
+            b"|-- A\n"
+            b"|   |-- .gitignore\n"
+            b"|   |-- keep.log\n"
+            b"|   `-- other.log\n"
+            b"|-- ignored-dir\n"
+            b"`-- junk.tmp\n",
+    )).?;
+
+    // With the flag: `ignored-dir/` and `*.tmp` hidden by the root's
+    // file, `A/*.log` hidden by the root's path rule, and `!keep.log`
+    // kept by A's own file.
+    let (ignoreLen, ignoreListed) = walked(
+        [b"--gitignore", b"--noreport", b"--charset=ascii"],
+        ignoreFixtureRoot,
+        &mut buffer[..],
+        allocator,
+    ).?;
+    test::expect(ignoreListed).?;
+    test::expect((&buffer[0..ignoreLen]).equals(
+        b"build/ignore-fixture\n"
+            b"`-- A\n"
+            b"    `-- keep.log\n",
+    )).?;
+    !()
+}
+
 pub fun main(init: process::Init) process::ExitCode!() {
     _ = init;
-    let cases: [test::Case; 8] = [
+    let cases: [test::Case; 9] = [
         .init("wildcard patterns", matchesPatterns),
         .init("name order", ordersNames),
         .init("size columns", formatsSizes),
@@ -446,9 +619,14 @@ pub fun main(init: process::Init) process::ExitCode!() {
         .init("entry filters", filtersEntries),
         .init("walks of the fixture", walksFixture),
         .init("odd roots", walksOddRoots),
+        .init("gitignore", gitignoreWalk),
     ];
     if createFixture() is error! {
         _ = io::debug("fixture: {}\n", [error]);
+        return process::ExitCode(1)!;
+    }
+    if createIgnoreFixture() is error! {
+        _ = io::debug("ignore-fixture: {}\n", [error]);
         return process::ExitCode(1)!;
     }
     let summary = test::Runner::init(cases).runWith(&mut \result -> {
@@ -457,6 +635,7 @@ pub fun main(init: process::Init) process::ExitCode!() {
         }
     });
     removeFixture();
+    removeIgnoreFixture();
     if not summary.isSuccessful() {
         return process::ExitCode(1)!;
     }

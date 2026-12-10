@@ -7,12 +7,13 @@
 // failure to open it is reported on the same line, as GNU tree does.
 
 using std::error;
-using std::fs::{Dir, FileKind};
+using std::fs::{Dir, FileKind, OpenOptions, RelativeNativePathView};
 using std::io;
 using std::mem;
 using std::result;
 using root::entry::{Entry, Filter, ListError, OpenFailure, Sink};
 using root::format;
+using root::gitignore::Ignores;
 using root::list;
 using root::list::{Lister, isSeparator};
 using root::options::Options;
@@ -87,6 +88,11 @@ where W: io::Writer
     /// For each open ancestor below the root, whether it was its parent's
     /// last entry, which decides between a pipe and a blank in the prefix.
     lastFlags: std::ArrayList[bool],
+    /// The .gitignore rules of the open ancestors, when `--gitignore` is
+    /// on; empty otherwise.
+    ignores: Ignores,
+    /// A .gitignore file is read into this before it is parsed.
+    ignoreBuffer: std::ArrayList[u8],
     directories: u64,
     files: u64,
     /// Directories below a root that could not be listed.
@@ -115,6 +121,8 @@ where W: io::Writer
             entries: .init(),
             scratch: .init(),
             lastFlags: .init(),
+            ignores: .init(),
+            ignoreBuffer: .init(),
             directories: 0,
             files: 0,
             failures: 0,
@@ -130,6 +138,8 @@ where W: io::Writer
         cleanup.attempt(self.entries.deinit(self.allocator));
         cleanup.attempt(self.scratch.deinit(self.allocator));
         cleanup.attempt(self.lastFlags.deinit(self.allocator));
+        cleanup.attempt(self.ignores.deinit(self.allocator));
+        cleanup.attempt(self.ignoreBuffer.deinit(self.allocator));
         cleanup.finish()
     }
 
@@ -155,12 +165,24 @@ where W: io::Writer
         };
         // Only read, so closing it cannot lose anything.
         defer _ = dir.close();
+        // Read the root's own .gitignore before listing its entries.
+        // The mark is the full root display length so that rules like
+        // `sub/*.log` are matched relative to the root directory.
+        if self.options.gitignore {
+            self.pushGitignore(&dir, self.display.len()).mapError(.OutOfMemory).?;
+        }
         if self.listDir(&mut dir) is failure! {
+            if self.options.gitignore {
+                self.ignores.pop();
+            }
             return self.writeUnlistedRoot(top, unlisted(failure).?);
         }
         self.writeColored(top, self.colorOf(.Directory)).?;
         self.put(b"\n").?;
         self.printEntries(dir, 1, base, nameBase).?;
+        if self.options.gitignore {
+            self.ignores.pop();
+        }
         !true
     }
 
@@ -202,7 +224,15 @@ where W: io::Writer
     fun listDir(&mut self, dir: &mut Dir) ListError!() {
         let base = self.entries.len();
         let nameBase = self.names.len();
-        let mut sink = Sink::init(&self.filter, &mut self.names, &mut self.entries, self.allocator);
+        let ignores: ?&Ignores = if self.options.gitignore { ?&self.ignores } else { null };
+        let mut sink = Sink::init(
+            &self.filter,
+            ignores,
+            self.display.asSlice(),
+            &mut self.names,
+            &mut self.entries,
+            self.allocator,
+        );
         let listed = self.lister.list(dir, self.display.asSlice(), self.separator, &mut sink);
         if listed is failure! {
             self.entries.truncate(base);
@@ -277,11 +307,21 @@ where W: io::Writer
                 let mut dir = opened;
                 // Only read, so closing it cannot lose anything.
                 defer _ = dir.close();
+                // The child's own .gitignore is read before it is listed,
+                // so its rules hide its entries like any ancestor's. The
+                // mark is the child's full display length: its rules are
+                // relative to the child directory itself.
+                if self.options.gitignore {
+                    self.pushGitignore(&dir, self.display.len()).mapError(.OutOfMemory).?;
+                }
                 if self.listDir(&mut dir) is failure! {
                     self.writeUnlisted(unlisted(failure).?).?;
                 } else {
                     self.put(b"\n").?;
                     self.printEntries(dir, depth + 1, base, nameBase).?;
+                }
+                if self.options.gitignore {
+                    self.ignores.pop();
                 }
             },
             failure! => self.writeUnlisted(unlisted(failure).?).?,
@@ -290,6 +330,35 @@ where W: io::Writer
         _ = self.lastFlags.pop();
         self.display.truncate(displayMark);
         !()
+    }
+
+    /// Reads the .gitignore file in `dir` into `ignoreBuffer` and pushes
+    /// the rules onto the ignore stack anchored at `displayMark`. Missing
+    /// or unreadable files push an empty level, keeping the stack balanced.
+    fun pushGitignore(&mut self, dir: &Dir, displayMark: usize) mem::Error!() {
+        self.ignoreBuffer.clear();
+        self.readGitignore(dir);
+        self.ignores.push(self.ignoreBuffer.asSlice(), displayMark, self.allocator)
+    }
+
+    /// Reads the `.gitignore` file inside `dir` into `ignoreBuffer`.
+    /// Leaves the buffer empty when the file is absent or cannot be read.
+    fun readGitignore(&mut self, dir: &Dir) () {
+        // The name must be NUL-terminated for the native API.
+        let name: [u8; 11] = b".gitignore\0";
+        let rel = if RelativeNativePathView::fromBytes(&name[..]) is !r { r } else {
+            return;
+        };
+        let mut file = if dir.openNativeFile(rel, OpenOptions::readOnly()) is !f { f } else {
+            return;
+        };
+        defer _ = file.close();
+        const maxBytes: usize = 256 * 1024;
+        let mut readBuf: [u8; 4096] = [0; 4096];
+        if file.reader(&mut readBuf[..]) is !reader {
+            let mut r = reader;
+            _ = std::io::readToEnd(&mut r, self.allocator, maxBytes, &mut self.ignoreBuffer);
+        }
     }
 
     /// Ends the line of a directory below a root that was not listed.

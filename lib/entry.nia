@@ -8,6 +8,7 @@
 
 using std::fs::FileKind;
 using std::mem;
+using root::gitignore::Ignores;
 using root::glob;
 
 /// One listed entry; its name is `names[nameStart..nameStart + nameLen]`.
@@ -100,6 +101,11 @@ extend Filter {
 /// Where a listing puts the entries of one directory.
 pub struct Sink {
     filter: &Filter,
+    /// The gitignore rules for the current directory and its ancestors;
+    /// null when `--gitignore` is off.
+    ignores: ?&Ignores,
+    /// The walker's printed path of the current directory.
+    display: &[u8],
     names: &mut std::ArrayList[u8],
     entries: &mut std::ArrayList[Entry],
     allocator: &mut mem::Allocator,
@@ -108,16 +114,26 @@ pub struct Sink {
 extend Sink {
     pub fun init(
         filter: &Filter,
+        ignores: ?&Ignores,
+        display: &[u8],
         names: &mut std::ArrayList[u8],
         entries: &mut std::ArrayList[Entry],
         allocator: &mut mem::Allocator,
     ) Sink {
-        .{ filter, names, entries, allocator }
+        .{ filter, ignores, display, names, entries, allocator }
     }
 
     /// Whether an entry is listed; see `Filter::keeps`.
     pub fun keeps(&self, name: &[u8], kind: FileKind, isDir: bool, hidden: bool) bool {
-        self.filter.keeps(name, kind, isDir, hidden)
+        if not self.filter.keeps(name, kind, isDir, hidden) {
+            return false;
+        }
+        if self.ignores is ?rules {
+            if rules.ignores(name, isDir, self.display) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether the listing must report sizes.
