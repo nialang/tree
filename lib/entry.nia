@@ -1,0 +1,149 @@
+// Directory entries as the walker stores them, and the sink a listing fills.
+//
+// Every entry of every directory on the current path lives in two shared
+// arrays: `names` holds the name bytes (followed by a symlink's target) and
+// `entries` the records that point into it. Each level appends past its
+// parent's region and truncates back when it is done, so listing a tree
+// allocates only while the arrays grow to their deepest working size.
+
+using std::fs::FileKind;
+using std::mem;
+using root::glob;
+
+/// One listed entry; its name is `names[nameStart..nameStart + nameLen]`.
+pub struct Entry {
+    nameStart: usize,
+    nameLen: usize,
+    /// A symlink's target follows its name in `names`; zero when unknown.
+    targetLen: usize,
+    kind: FileKind,
+    /// Whether the entry is a directory, or a symlink that resolves to one.
+    isDir: bool,
+    size: u64,
+}
+
+extend Entry {
+    /// The entry's name within the shared name storage.
+    pub fun name(&self, names: &[u8]) &[u8] {
+        &names[self.nameStart..(self.nameStart + self.nameLen)]
+    }
+
+    /// The symlink target within the shared name storage; empty if unknown.
+    pub fun target(&self, names: &[u8]) &[u8] {
+        let start = self.nameStart + self.nameLen;
+        &names[start..(start + self.targetLen)]
+    }
+}
+
+/// Why a directory could not be opened.
+pub enum OpenFailure {
+    NotFound,
+    Denied,
+    /// A chain of symlinks that never ends.
+    Loop,
+    Other,
+}
+
+/// Why a directory could not be listed.
+pub enum ListError {
+    /// The path names something other than a directory, such as a file
+    /// given as a root.
+    NotDirectory,
+    /// The directory could not be opened.
+    Open(OpenFailure),
+    /// Reading the directory failed part way.
+    Read,
+    /// The entry storage could not grow.
+    OutOfMemory(mem::Error),
+}
+
+/// Which entries are kept.
+pub struct Filter {
+    all: bool,
+    dirsOnly: bool,
+    /// Only entries matching this pattern are kept, apart from directories
+    /// the walk descends into.
+    include: ?&[u8],
+    /// Entries matching this pattern are dropped.
+    exclude: ?&[u8],
+    ignoreCase: bool,
+    /// Whether listings must report sizes, which may cost a system call.
+    wantSize: bool,
+}
+
+extend Filter {
+    /// Whether an entry named `name` of `kind` is listed. `isDir` follows
+    /// symlinks; `hidden` is the system's own hidden mark, on top of a
+    /// leading dot.
+    pub fun keeps(&self, name: &[u8], kind: FileKind, isDir: bool, hidden: bool) bool {
+        if not self.all and (hidden or (name.len() != 0 and name[0] == b'.')) {
+            return false;
+        }
+        if self.dirsOnly and not isDir {
+            return false;
+        }
+        if self.exclude is ?pattern {
+            if glob::matchesAny(pattern, name, self.ignoreCase) {
+                return false;
+            }
+        }
+        // A symlink to a directory is a leaf, so `-P` filters it like a file.
+        if self.include is ?pattern {
+            if kind != .Directory and not glob::matchesAny(pattern, name, self.ignoreCase) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Where a listing puts the entries of one directory.
+pub struct Sink {
+    filter: &Filter,
+    names: &mut std::ArrayList[u8],
+    entries: &mut std::ArrayList[Entry],
+    allocator: &mut mem::Allocator,
+}
+
+extend Sink {
+    pub fun init(
+        filter: &Filter,
+        names: &mut std::ArrayList[u8],
+        entries: &mut std::ArrayList[Entry],
+        allocator: &mut mem::Allocator,
+    ) Sink {
+        .{ filter, names, entries, allocator }
+    }
+
+    /// Whether an entry is listed; see `Filter::keeps`.
+    pub fun keeps(&self, name: &[u8], kind: FileKind, isDir: bool, hidden: bool) bool {
+        self.filter.keeps(name, kind, isDir, hidden)
+    }
+
+    /// Whether the listing must report sizes.
+    pub fun wantsSize(&self) bool {
+        self.filter.wantSize
+    }
+
+    /// Stores an entry the filter kept; `target` is a symlink's target.
+    pub fun add(
+        &mut self,
+        name: &[u8],
+        kind: FileKind,
+        isDir: bool,
+        size: u64,
+        target: &[u8],
+    ) mem::Error!() {
+        let nameStart = self.names.len();
+        self.names.appendSlice(self.allocator, name).?;
+        self.names.appendSlice(self.allocator, target).?;
+        self.entries.push(self.allocator, .{
+            nameStart,
+            nameLen: name.len(),
+            targetLen: target.len(),
+            kind,
+            isDir,
+            size,
+        })
+    }
+}

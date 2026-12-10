@@ -1,0 +1,153 @@
+// Shell-style wildcard matching for the `-P` and `-I` patterns.
+//
+// A pattern is one or more alternatives separated by `|`. In an alternative,
+// `*` matches any run of characters, `?` one character, `[...]` one byte from
+// a set (`[!...]` or `[^...]` negates it, `a-z` is a range), and `\` makes the
+// next byte literal. Names are matched as UTF-8 bytes, and `?` and `*` step
+// over whole UTF-8 sequences so that a multi-byte character counts once.
+
+/// Whether `name` matches one of the `|`-separated alternatives of `pattern`.
+pub fun matchesAny(pattern: &[u8], name: &[u8], ignoreCase: bool) bool {
+    let mut start: usize = 0;
+    let mut index: usize = 0;
+    while index <= pattern.len() {
+        if index == pattern.len() or pattern[index] == b'|' {
+            if matches(&pattern[start..index], name, ignoreCase) {
+                return true;
+            }
+            start = index + 1;
+        } else if pattern[index] == b'\\' {
+            // An escaped `|` belongs to the alternative.
+            index += 1;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Whether `name` matches the single alternative `pattern`.
+///
+/// The usual linear-time backtracking: only the most recent `*` is retried,
+/// which is enough because a later `*` can absorb whatever an earlier one
+/// would have.
+pub fun matches(pattern: &[u8], name: &[u8], ignoreCase: bool) bool {
+    let mut p: usize = 0;
+    let mut n: usize = 0;
+    let mut starPattern: ?usize = null;
+    let mut starName: usize = 0;
+    while n < name.len() {
+        if p < pattern.len() {
+            let token = pattern[p];
+            if token == b'*' {
+                starPattern = ?p;
+                starName = n;
+                p += 1;
+                continue;
+            }
+            if token == b'?' {
+                p += 1;
+                n += sequenceLen(name, n);
+                continue;
+            }
+            if token == b'[' {
+                if matchClass(pattern, p, name[n], ignoreCase) is ?(next, matched) {
+                    if matched {
+                        p = next;
+                        n += 1;
+                        continue;
+                    }
+                } else if fold(name[n], ignoreCase) == b'[' {
+                    // An unterminated `[` is literal.
+                    p += 1;
+                    n += 1;
+                    continue;
+                }
+            } else {
+                let literal = if token == b'\\' and p + 1 < pattern.len() {
+                    p += 1;
+                    pattern[p]
+                } else {
+                    token
+                };
+                if fold(literal, ignoreCase) == fold(name[n], ignoreCase) {
+                    p += 1;
+                    n += 1;
+                    continue;
+                }
+            }
+        }
+        // Mismatch: let the last `*` absorb one more character, if any.
+        if starPattern is ?star {
+            starName += sequenceLen(name, starName);
+            n = starName;
+            p = star + 1;
+            continue;
+        }
+        return false;
+    }
+    while p < pattern.len() and pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// The class starting at `pattern[open]`: the index after its `]` and whether
+/// `byte` is in it; `null` when the class has no closing `]`.
+fun matchClass(pattern: &[u8], open: usize, byte: u8, ignoreCase: bool) ?(usize, bool) {
+    let mut index = open + 1;
+    let negated = index < pattern.len() and (pattern[index] == b'!' or pattern[index] == b'^');
+    if negated {
+        index += 1;
+    }
+    let value = fold(byte, ignoreCase);
+    let mut found = false;
+    let mut first = true;
+    while index < pattern.len() {
+        let mut low = pattern[index];
+        // A `]` first in the class is a member, not its end.
+        if low == b']' and not first {
+            return ?(index + 1, found != negated);
+        }
+        first = false;
+        if low == b'\\' and index + 1 < pattern.len() {
+            index += 1;
+            low = pattern[index];
+        }
+        let mut high = low;
+        if index + 2 < pattern.len() and pattern[index + 1] == b'-' and pattern[index + 2] != b']' {
+            high = pattern[index + 2];
+            index += 2;
+        }
+        let foldedLow = fold(low, ignoreCase);
+        let foldedHigh = fold(high, ignoreCase);
+        if (value >= foldedLow and value <= foldedHigh) or (value >= low and value <= high) {
+            found = true;
+        }
+        index += 1;
+    }
+    null
+}
+
+/// The length of the UTF-8 sequence starting at `bytes[index]`, at least one
+/// and never past the end; invalid bytes count as one character each.
+fun sequenceLen(bytes: &[u8], index: usize) usize {
+    let lead = bytes[index];
+    let mut len: usize = 1;
+    if lead >= 0xf0 {
+        len = 4;
+    } else if lead >= 0xe0 {
+        len = 3;
+    } else if lead >= 0xc0 {
+        len = 2;
+    }
+    let mut end = index + 1;
+    while end < bytes.len() and end < index + len and (bytes[end] & 0xc0) == 0x80 {
+        end += 1;
+    }
+    end - index
+}
+
+/// `byte` in lower case when matching ignores case.
+fun fold(byte: u8, ignoreCase: bool) u8 {
+    if ignoreCase and byte >= b'A' and byte <= b'Z' { byte + 32 } else { byte }
+}

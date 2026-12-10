@@ -1,0 +1,202 @@
+// Opening and listing directories through `std::fs`.
+//
+// A directory is read in batches into one buffer, so listing it costs an
+// open, a call per batch, and a close; the batch already tells each entry's
+// kind, and on Windows its size and hidden mark. Symlinks cost more: their
+// targets are read, and they are followed to tell whether they lead to a
+// directory. A `Dir` follows a link only to somewhere beneath itself, while
+// a link may lead anywhere, so links are followed by path.
+//
+// A child is opened through its parent's handle rather than by path, so a
+// listing never hands the system a path to resolve again, and no path grows
+// too long however deep the tree.
+
+using std::fs;
+using std::fs::{
+    Dir,
+    DirEntry,
+    DirIterator,
+    MetadataOptions,
+    NativePathView,
+    OpenDirOptions,
+    OperationError,
+    RelativeNativePathView,
+};
+using std::mem;
+using std::result;
+using std::slice;
+using root::entry::{ListError, Sink};
+
+/// The byte that joins path components in printed paths.
+@[if os == "windows"]
+pub const separator: u8 = b'\\';
+@[if os != "windows"]
+pub const separator: u8 = b'/';
+
+/// Bytes of entries read per call.
+const batchCapacity: usize = 64 * 1024;
+/// A name and its NUL: file systems limit a name to 255 bytes, or to 255
+/// UTF-16 units, which take at most three bytes each in UTF-8.
+const nameCapacity: usize = 255 * 3 + 1;
+/// A link target; a longer one is shown without its target.
+const targetCapacity: usize = 16 * 1024;
+
+/// The buffers a listing reads into.
+pub struct Lister {
+    batch: [u8; batchCapacity],
+    /// The name being opened, NUL-terminated.
+    name: [u8; nameCapacity],
+    target: [u8; targetCapacity],
+    /// The NUL-terminated path being opened or followed.
+    path: std::ArrayList[u8],
+}
+
+extend Lister {
+    pub fun init() Lister {
+        .{
+            batch: [0; batchCapacity],
+            name: [0; nameCapacity],
+            target: [0; targetCapacity],
+            path: .init(),
+        }
+    }
+
+    pub fun deinit(&mut self, allocator: &mut mem::Allocator) mem::Error!() {
+        self.path.deinit(allocator)
+    }
+
+    /// Opens `top`, a path as the user typed it, following a final link.
+    pub fun openRoot(&mut self, allocator: &mut mem::Allocator, top: &[u8]) ListError!Dir {
+        self.path.clear();
+        self.path.appendSlice(allocator, top).mapError(.OutOfMemory).?;
+        self.path.push(allocator, 0).mapError(.OutOfMemory).?;
+        let path = NativePathView::fromBytes(self.path.asSlice())
+            .mapError(\_ -> ListError::Open(.Other))
+            .?;
+        Dir::openNative(path, OpenDirOptions::init()).mapError(openError)
+    }
+
+    /// Opens the directory `name` in `parent`. A link is not followed: one
+    /// that replaced the directory since it was listed is not a directory.
+    pub fun openChild(&mut self, parent: &Dir, name: &[u8]) ListError!Dir {
+        let child = self.relativeName(name).?;
+        parent.openNativeDir(child, OpenDirOptions::noFollow()).mapError(openError)
+    }
+
+    /// Lists `dir`, whose path as printed is `path`, into `sink`.
+    pub fun list(
+        &mut self,
+        dir: &mut Dir,
+        path: &[u8],
+        separator: u8,
+        sink: &mut Sink,
+    ) ListError!() {
+        let mut entries = dir.entries(&mut self.batch[..]).mapError(\_ -> ListError::Read).?;
+        defer entries.close().mapError(\_ -> ListError::Read).?;
+        for result in entries {
+            let entry = result.mapError(\_ -> ListError::Read).?;
+            if not entry.isDot() and not entry.isDotDot() {
+                self.add(dir, &entries, &entry, path, separator, sink).?;
+            }
+        }
+        !()
+    }
+
+    /// Adds `entry` of `dir`, which `entries` listed, if the sink keeps it.
+    fun add(
+        &mut self,
+        dir: &Dir,
+        entries: &DirIterator,
+        entry: &DirEntry,
+        path: &[u8],
+        separator: u8,
+        sink: &mut Sink,
+    ) ListError!() {
+        let name = entry.name();
+        let kind = entry.kind();
+        let isLink = kind == .Symlink;
+        let isDir = if isLink {
+            self.leadsToDirectory(sink.allocator, path, separator, name).?
+        } else {
+            kind == .Directory
+        };
+        if not sink.keeps(name, kind, isDir, entry.isHidden()) {
+            return !();
+        }
+        // A size that cannot be read shows as zero, as a target that cannot
+        // be read is not shown.
+        let mut size: u64 = 0;
+        if sink.wantsSize() {
+            if entries.metadata(entry, MetadataOptions::noFollow()) is !metadata {
+                size = metadata.size();
+            }
+        }
+        let targetLen = if isLink { self.readTarget(dir, name) } else { 0 };
+        sink.add(name, kind, isDir, size, &self.target[0..targetLen]).mapError(.OutOfMemory)
+    }
+
+    /// Whether the link `name` in the directory printed as `path` leads to a
+    /// directory.
+    fun leadsToDirectory(
+        &mut self,
+        allocator: &mut mem::Allocator,
+        path: &[u8],
+        separator: u8,
+        name: &[u8],
+    ) ListError!bool {
+        self.path.clear();
+        self.path.appendSlice(allocator, path).mapError(.OutOfMemory).?;
+        if path.len() != 0 and not isSeparator(path[path.len() - 1], separator) {
+            self.path.push(allocator, separator).mapError(.OutOfMemory).?;
+        }
+        self.path.appendSlice(allocator, name).mapError(.OutOfMemory).?;
+        self.path.push(allocator, 0).mapError(.OutOfMemory).?;
+        let link = if NativePathView::fromBytes(self.path.asSlice()) is !link { link } else {
+            return !false;
+        };
+        if fs::nativeMetadata(link, MetadataOptions::init()) is !metadata {
+            return !(metadata.kind() == .Directory);
+        }
+        !false
+    }
+
+    /// Reads the target of the link `name` in `dir` into `target` and returns
+    /// its length; zero when it cannot be read.
+    fun readTarget(&mut self, dir: &Dir, name: &[u8]) usize {
+        let link = if self.relativeName(name) is !link { link } else {
+            return 0;
+        };
+        if dir.readNativeLink(link, &mut self.target[..]) is !target { target.len() } else { 0 }
+    }
+
+    /// `name` with a NUL, in `name`.
+    fun relativeName(&mut self, name: &[u8]) ListError!RelativeNativePathView {
+        if name.len() >= nameCapacity {
+            return .Open(.Other)!;
+        }
+        _ = (&mut self.name[0..name.len()]).copyFrom(name);
+        self.name[name.len()] = 0;
+        RelativeNativePathView::fromBytes(&self.name[0..(name.len() + 1)])
+            .mapError(\_ -> ListError::Open(.Other))
+    }
+}
+
+/// Whether `byte` separates path components: `/`, or the platform's own.
+pub fun isSeparator(byte: u8, separator: u8) bool {
+    byte == b'/' or byte == separator
+}
+
+/// The listing error a failed open stands for.
+fun openError(error: OperationError) ListError {
+    let cause = match error {
+        .System { operation: _, cause } => cause,
+        .Path { operation: _, cause: _ } => return .Open(.Other),
+    };
+    match cause {
+        .NotDir => .NotDirectory,
+        .NotFound => .Open(.NotFound),
+        .PermissionDenied, .Access => .Open(.Denied),
+        .SymlinkLoop => .Open(.Loop),
+        _ => .Open(.Other),
+    }
+}

@@ -1,0 +1,87 @@
+// Number formatting for sizes and the closing report, written into caller
+// buffers so that printing an entry never allocates.
+
+/// The longest text `decimal` produces: the digits of `u64::MAX`.
+pub const decimalCapacity: usize = 20;
+
+/// The longest text `sizeField` produces.
+pub const sizeFieldCapacity: usize = 24;
+
+static units = b"BKMGTPE";
+
+/// `value` in decimal, written at the end of `buffer`, which holds at least
+/// `decimalCapacity` bytes.
+pub fun decimal(value: u64, buffer: &mut [u8]) &[u8] {
+    let mut start = buffer.len();
+    let mut rest = value;
+    loop {
+        start -= 1;
+        buffer[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    &buffer[start..]
+}
+
+/// The bracketed size column: `[       1234]` for bytes, or `[1.2K]` when
+/// `human` is set, sized as GNU tree sizes it so columns line up the same way.
+/// `buffer` holds at least `sizeFieldCapacity` bytes.
+pub fun sizeField(size: u64, human: bool, buffer: &mut [u8]) &[u8] {
+    let mut len: usize = 0;
+    buffer[len] = b'[';
+    len += 1;
+    if human {
+        len = writeHuman(size, buffer, len);
+    } else {
+        let mut digits: [u8; decimalCapacity] = [0; decimalCapacity];
+        len = writePadded(decimal(size, &mut digits[..]), 11, buffer, len);
+    }
+    buffer[len] = b']';
+    &buffer[0..(len + 1)]
+}
+
+/// Writes `size` in four columns with a binary unit: `1023`, `1.5K`, ` 12M`.
+fun writeHuman(size: u64, buffer: &mut [u8], at: usize) usize {
+    let mut digits: [u8; decimalCapacity] = [0; decimalCapacity];
+    if size < 1024 {
+        return writePadded(decimal(size, &mut digits[..]), 4, buffer, at);
+    }
+    // Find the unit, keeping the value in the next smaller unit so the
+    // fraction survives without floating point or overflow.
+    let mut unit: usize = 1;
+    let mut scaled = size;
+    while scaled >= 1024 * 1024 and unit + 1 < units.len() {
+        scaled /= 1024;
+        unit += 1;
+    }
+    let tenths = (scaled * 10 + 512) / 1024;
+    if tenths < 100 {
+        buffer[at] = b'0' + (tenths / 10) as u8;
+        buffer[at + 1] = b'.';
+        buffer[at + 2] = b'0' + (tenths % 10) as u8;
+        buffer[at + 3] = units[unit];
+        return at + 4;
+    }
+    let whole = (scaled + 512) / 1024;
+    let len = writePadded(decimal(whole, &mut digits[..]), 3, buffer, at);
+    buffer[len] = units[unit];
+    len + 1
+}
+
+/// Writes `text` right-aligned in `width` columns; returns the new length.
+fun writePadded(text: &[u8], width: usize, buffer: &mut [u8], at: usize) usize {
+    let mut len = at;
+    let mut pad = if text.len() < width { width - text.len() } else { 0 };
+    while pad > 0 {
+        buffer[len] = b' ';
+        len += 1;
+        pad -= 1;
+    }
+    for &byte in text {
+        buffer[len] = byte;
+        len += 1;
+    }
+    len
+}

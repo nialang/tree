@@ -1,0 +1,138 @@
+// tree: prints the contents of directories as an indented tree.
+
+using std::io;
+using std::mem;
+using std::process;
+using std::result;
+using tree::options;
+using tree::options::{Options, ParseError};
+using tree::walk::{WalkError, Walker};
+
+static version = b"tree 0.1.0, written in Nia\n";
+static currentDir = b".";
+
+/// Exit statuses, as `ls` uses them: 1 for a minor problem, a directory
+/// below a root that could not be listed or output that could not be
+/// written; 2 for serious trouble, a bad command line or a root that could
+/// not be listed.
+const minorStatus: i32 = 1;
+const seriousStatus: i32 = 2;
+
+/// Output buffered before a write, so a tree of any size costs one write per
+/// buffer-full.
+const outputCapacity: usize = 64 * 1024;
+
+pub fun main(init: process::Init) process::ExitCode!() {
+    let mut page: mem::PageAllocator = .init();
+    let mut allocator: mem::GeneralPurposeAllocator = .init(page);
+    defer allocator.deinit().?;
+
+    let mut args: std::ArrayList[&[u8]] = .init();
+    defer args.deinit(allocator).?;
+    for arg in init.args().skipProgram() {
+        args.push(allocator, arg.bytes()).?;
+    }
+    let mut roots: std::ArrayList[&[u8]] = .init();
+    defer roots.deinit(allocator).?;
+
+    let command = match options::parse(args.asSlice(), &mut roots, allocator) {
+        !command => command,
+        error! => {
+            reportUsageError(error);
+            return process::ExitCode(seriousStatus)!;
+        },
+    };
+    let config = match command {
+        .Run(config) => config,
+        .Help => return printStatic(options::usage),
+        .Version => return printStatic(version),
+    };
+    if roots.isEmpty() {
+        roots.push(allocator, currentDir).?;
+    }
+
+    match run(config, roots.asSlice(), allocator) {
+        !.Complete => !(),
+        !.Partial => process::ExitCode(minorStatus)!,
+        !.RootFailed => process::ExitCode(seriousStatus)!,
+        .Write! => process::ExitCode(minorStatus)!,
+        .OutOfMemory(_)! => {
+            writeError([b"tree: out of memory\n"]);
+            process::ExitCode(minorStatus)!
+        },
+    }
+}
+
+/// How much of the requested trees could be listed.
+enum Outcome {
+    Complete,
+    /// Some directory below a root could not be listed.
+    Partial,
+    /// Some root could not be listed.
+    RootFailed,
+}
+
+/// Prints the trees under `roots`.
+fun run(config: Options, roots: &[&[u8]], allocator: &mut mem::Allocator) WalkError!Outcome {
+    let mut buffer: [u8; outputCapacity];
+    let mut stdout = io::FileWriter::stdout(&mut buffer[..]);
+    if config.color {
+        // A console that cannot show colours shows their sequences instead,
+        // which is no reason to stop.
+        _ = stdout.enableAnsiEscapes();
+    }
+    let mut walker: Walker[io::FileWriter] = .init(config, &mut stdout, allocator);
+    defer _ = walker.deinit();
+
+    let mut allListed = true;
+    for &top in roots {
+        if not walker.tree(top).? {
+            allListed = false;
+        }
+    }
+    if config.report {
+        walker.writeReport().?;
+    }
+    stdout.flush().mapError(\_ -> WalkError::Write).?;
+    if not allListed {
+        !.RootFailed
+    } else if walker.hadFailures() {
+        !.Partial
+    } else {
+        !.Complete
+    }
+}
+
+/// Prints fixed text to standard output.
+fun printStatic(text: &[u8]) process::ExitCode!() {
+    let mut buffer: [u8; 1024];
+    let mut stdout = io::FileWriter::stdout(&mut buffer[..]);
+    stdout.writeAll(text).mapError(\_ -> process::ExitCode(minorStatus)).?;
+    stdout.flush().mapError(\_ -> process::ExitCode(minorStatus))
+}
+
+/// Explains a rejected command line on standard error.
+fun reportUsageError(error: ParseError) () {
+    match error {
+        .UnknownOption(arg) => writeError([b"tree: unknown option '", arg, b"'\n"]),
+        .MissingValue(arg) => writeError([b"tree: option '", arg, b"' needs a value\n"]),
+        .InvalidLevel(value) => {
+            writeError([b"tree: invalid level '", value, b"', must be at least 1\n"]);
+        },
+        .InvalidCharset(value) => {
+            writeError([b"tree: unknown charset '", value, b"', use utf-8 or ascii\n"]);
+        },
+        .OutOfMemory(_) => writeError([b"tree: out of memory\n"]),
+    }
+    writeError([b"usage: tree [options] [directory ...]; see tree --help\n"]);
+}
+
+/// Writes `parts` to standard error; a failure there has nowhere to go.
+fun writeError(parts: &[&[u8]]) () {
+    let mut buffer: [u8; 256];
+    let mut stderr = io::FileWriter::stderr(&mut buffer[..]);
+    for &part in parts {
+        _ = stderr.writeAll(part);
+    }
+    _ = stderr.flush();
+}

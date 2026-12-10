@@ -1,0 +1,291 @@
+// Command-line options.
+//
+// The flags follow GNU tree's names so that existing habits carry over; only
+// the subset that a fast, native lister needs is accepted.
+
+using std::mem;
+using std::option;
+using std::result;
+using std::slice;
+using root::entry::Filter;
+using root::order::Order;
+
+/// The characters that draw the tree.
+pub enum Charset {
+    Utf8,
+    Ascii,
+}
+
+/// Everything a run is configured by, except the roots.
+pub struct Options {
+    all: bool,
+    dirsOnly: bool,
+    fullPath: bool,
+    noIndent: bool,
+    maxLevel: ?usize,
+    include: ?&[u8],
+    exclude: ?&[u8],
+    ignoreCase: bool,
+    size: bool,
+    human: bool,
+    classify: bool,
+    color: bool,
+    sorted: bool,
+    reverse: bool,
+    dirsFirst: bool,
+    report: bool,
+    charset: Charset,
+}
+
+extend Options {
+    /// The defaults: sorted, uncoloured UTF-8 lines with a report.
+    pub fun init() Options {
+        .{
+            all: false,
+            dirsOnly: false,
+            fullPath: false,
+            noIndent: false,
+            maxLevel: null,
+            include: null,
+            exclude: null,
+            ignoreCase: false,
+            size: false,
+            human: false,
+            classify: false,
+            color: false,
+            sorted: true,
+            reverse: false,
+            dirsFirst: false,
+            report: true,
+            charset: .Utf8,
+        }
+    }
+
+    /// The entry filter these options select.
+    pub fun filter(&self) Filter {
+        .{
+            all: self.all,
+            dirsOnly: self.dirsOnly,
+            include: self.include,
+            exclude: self.exclude,
+            ignoreCase: self.ignoreCase,
+            wantSize: self.size or self.human,
+        }
+    }
+
+    /// The entry order these options select.
+    pub fun order(&self) Order {
+        .{ sorted: self.sorted, reverse: self.reverse, dirsFirst: self.dirsFirst }
+    }
+}
+
+/// What the command line asks for.
+pub enum Command {
+    /// List the roots collected by `parse`.
+    Run(Options),
+    Help,
+    Version,
+}
+
+/// Why a command line was rejected; each case keeps the offending argument.
+pub enum ParseError {
+    UnknownOption(&[u8]),
+    MissingValue(&[u8]),
+    InvalidLevel(&[u8]),
+    InvalidCharset(&[u8]),
+    OutOfMemory(mem::Error),
+}
+
+/// Parses `args`, without the program name, and appends the roots to `roots`.
+pub fun parse(
+    args: &[&[u8]],
+    roots: &mut std::ArrayList[&[u8]],
+    allocator: &mut mem::Allocator,
+) ParseError!Command {
+    let mut options = Options::init();
+    let mut index: usize = 0;
+    let mut optionsEnded = false;
+    while index < args.len() {
+        let arg = args[index];
+        index += 1;
+        if optionsEnded or arg.len() < 2 or arg[0] != b'-' {
+            roots.push(allocator, arg).mapError(.OutOfMemory).?;
+            continue;
+        }
+        if arg.equals(b"--") {
+            optionsEnded = true;
+            continue;
+        }
+        if arg[1] == b'-' {
+            match parseLong(arg, args, &mut index, &mut options).? {
+                ?command => return !command,
+                null => {},
+            }
+            continue;
+        }
+        // A cluster of short flags; one that takes a value ends the cluster.
+        let mut at: usize = 1;
+        while at < arg.len() {
+            let flag = arg[at];
+            at += 1;
+            if flag == b'L' or flag == b'P' or flag == b'I' {
+                let value = if at < arg.len() {
+                    &arg[at..]
+                } else if index < args.len() {
+                    index += 1;
+                    args[index - 1]
+                } else {
+                    return .MissingValue(arg)!;
+                };
+                at = arg.len();
+                if flag == b'L' {
+                    options.maxLevel = ?parseLevel(value).okOr(ParseError::InvalidLevel(value)).?;
+                } else if flag == b'P' {
+                    options.include = ?value;
+                } else {
+                    options.exclude = ?value;
+                }
+                continue;
+            }
+            if not setShortFlag(&mut options, flag) {
+                return .UnknownOption(arg)!;
+            }
+        }
+    }
+    !.Run(options)
+}
+
+/// Applies a short flag without a value; whether `flag` is one.
+fun setShortFlag(options: &mut Options, flag: u8) bool {
+    match flag {
+        b'a' => options.all = true,
+        b'd' => options.dirsOnly = true,
+        b'f' => options.fullPath = true,
+        b'i' => options.noIndent = true,
+        b's' => options.size = true,
+        b'h' => options.human = true,
+        b'F' => options.classify = true,
+        b'C' => options.color = true,
+        b'n' => options.color = false,
+        b'U' => options.sorted = false,
+        b'r' => options.reverse = true,
+        _ => return false,
+    }
+    true
+}
+
+/// Applies a `--name` option; the command it stands for, if it ends parsing.
+fun parseLong(
+    arg: &[u8],
+    args: &[&[u8]],
+    index: &mut usize,
+    options: &mut Options,
+) ParseError!?Command {
+    // `--name=value` and `--name value` are the same.
+    let mut name = &arg[2..];
+    let mut inline: ?&[u8] = null;
+    for at in 0..name.len() {
+        if name[at] == b'=' {
+            inline = ?&name[(at + 1)..];
+            name = &name[0..at];
+            break;
+        }
+    }
+    if name.equals(b"help") {
+        return !?Command::Help;
+    }
+    if name.equals(b"version") {
+        return !?Command::Version;
+    }
+    if name.equals(b"charset") {
+        let value = if inline is ?text {
+            text
+        } else if index.* < args.len() {
+            index.* += 1;
+            args[index.* - 1]
+        } else {
+            return .MissingValue(arg)!;
+        };
+        options.charset = parseCharset(value).okOr(ParseError::InvalidCharset(value)).?;
+        return !null;
+    }
+    if inline.isPresent() {
+        return .UnknownOption(arg)!;
+    }
+    if name.equals(b"noreport") {
+        options.report = false;
+    } else if name.equals(b"dirsfirst") {
+        options.dirsFirst = true;
+    } else if name.equals(b"ignore-case") {
+        options.ignoreCase = true;
+    } else {
+        return .UnknownOption(arg)!;
+    }
+    !null
+}
+
+/// A positive depth limit in decimal; `null` when `text` is not one.
+pub fun parseLevel(text: &[u8]) ?usize {
+    if text.len() == 0 {
+        return null;
+    }
+    let mut value: usize = 0;
+    for &byte in text {
+        if byte < b'0' or byte > b'9' {
+            return null;
+        }
+        value = value.checkedMul(10).?.checkedAdd((byte - b'0') as usize).?;
+    }
+    if value == 0 { null } else { ?value }
+}
+
+/// The charset a `--charset` value names, ignoring case.
+fun parseCharset(text: &[u8]) ?Charset {
+    let mut lower: [u8; 8] = [0; 8];
+    if text.len() > lower.len() {
+        return null;
+    }
+    for at in 0..text.len() {
+        let byte = text[at];
+        lower[at] = if byte >= b'A' and byte <= b'Z' { byte + 32 } else { byte };
+    }
+    let folded = &lower[0..text.len()];
+    if folded.equals(b"ascii") {
+        ?Charset::Ascii
+    } else if folded.equals(b"utf-8") or folded.equals(b"utf8") {
+        ?Charset::Utf8
+    } else {
+        null
+    }
+}
+
+/// The text `--help` prints.
+pub static usage = b"usage: tree [options] [directory ...]\n"
+    b"\n"
+    b"Listing:\n"
+    b"  -a            list all files, including those starting with '.'\n"
+    b"  -d            list directories only\n"
+    b"  -L level      descend at most `level` directories deep\n"
+    b"  -P pattern    list only files matching the pattern (dirs always shown)\n"
+    b"  -I pattern    do not list entries matching the pattern\n"
+    b"  --ignore-case match patterns without regard to case\n"
+    b"                patterns use * ? [...] and | between alternatives\n"
+    b"\n"
+    b"Printing:\n"
+    b"  -f            print the full path of each entry\n"
+    b"  -i            do not print indentation lines\n"
+    b"  -s            print the size of each entry in bytes\n"
+    b"  -h            print sizes in a human-readable form (1.5K, 12M)\n"
+    b"  -F            append / to directories, @ to symlinks, | to FIFOs, = to sockets\n"
+    b"  -C            colourize directories and symlinks\n"
+    b"  -n            no colour (the default)\n"
+    b"  --charset X   draw lines with `utf-8` (default) or `ascii` characters\n"
+    b"  --noreport    omit the directory and file count at the end\n"
+    b"\n"
+    b"Sorting:\n"
+    b"  -U            leave entries in directory order (fastest)\n"
+    b"  -r            reverse the order\n"
+    b"  --dirsfirst   list directories before files\n"
+    b"\n"
+    b"  --help        print this help\n"
+    b"  --version     print the version\n";

@@ -1,0 +1,19 @@
+[package]
+namespace = "nia"
+name = "tree"
+version = "0.1.0"
+protocol-epoch = 4
+
+[library]
+path = "lib/root.nia"
+
+[[executable]]
+name = "tree"
+path = "src/main.nia"
+
+[[test]]
+name = "unit"
+path = "tests/unit.nia"
+
+[profile.release]
+cpu = "baseline"

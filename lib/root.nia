@@ -1,0 +1,12 @@
+// The tree library: lists directory contents as an indented tree.
+//
+// The walker and its helpers are portable: `list` reads directories through
+// `std::fs`, and the program prints through `std::io`.
+
+pub module entry;
+pub module format;
+pub module glob;
+pub module list;
+pub module options;
+pub module order;
+pub module walk;

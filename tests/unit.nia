@@ -1,0 +1,464 @@
+// The tree library: wildcard matching, name order, number formatting, the
+// command line, and whole walks over a fixture tree on the platform the
+// suite runs on.
+
+using std::io;
+using std::iter;
+using std::mem;
+using std::option;
+using std::process;
+using std::slice;
+using std::test;
+using std::fs::{CreateDirOptions, CreateOptions, Dir, OpenOptions, RelativePathView};
+using tree::entry::Filter;
+using tree::format;
+using tree::glob;
+using tree::options;
+using tree::options::Options;
+using tree::order;
+using tree::walk::Walker;
+
+/// Patterns match whole names: wildcards, sets, escapes, alternatives, and
+/// case folding only when asked for.
+fun matchesPatterns() test::Error!() {
+    // (pattern, name, ignore case, whether it matches)
+    let cases: [(&[u8], &[u8], bool, bool); 22] = [
+        (b"*.c", b"main.c", false, true),
+        (b"*.c", b"main.h", false, false),
+        // A pattern matches the whole name, not a part of it.
+        (b"*.c", b"main.cc", false, false),
+        (b"main", b"main.c", false, false),
+        (b"*", b"", false, true),
+        (b"?", b"", false, false),
+        (b"a?c", b"abc", false, true),
+        // `?` takes one character, however many bytes it has.
+        (b"a?c", b"a\u{4e2d}c", false, true),
+        (b"*.[ch]", b"x.h", false, true),
+        (b"*.[ch]", b"x.o", false, false),
+        (b"[a-c]x", b"bx", false, true),
+        (b"[!a-c]x", b"bx", false, false),
+        (b"[^a-c]x", b"dx", false, true),
+        (b"\\*", b"*", false, true),
+        (b"\\*", b"a", false, false),
+        (b"*.bin|Docs", b"Docs", false, true),
+        (b"*.bin|Docs", b"big.bin", false, true),
+        (b"*.bin|Docs", b"Doc", false, false),
+        // An escaped `|` is part of its alternative.
+        (b"a\\|b", b"a|b", false, true),
+        (b"*.C", b"b.c", false, false),
+        (b"*.C", b"b.c", true, true),
+        // Backtracking past an earlier partial match of the star.
+        (b"*ab", b"aab", false, true),
+    ];
+    for &(pattern, name, ignoreCase, expected) in &cases[..] {
+        test::expectEqual(glob::matchesAny(pattern, name, ignoreCase), expected).?;
+    }
+    !()
+}
+
+/// Names sort without regard to ASCII case, and exact bytes break ties so the
+/// order is total.
+fun ordersNames() test::Error!() {
+    // Each name sorts before the next.
+    let sorted: [&[u8]; 8] = [b"a", b"B", b"b", b"main.c", b"Makefile", b"z", b"Z1", b"\u{4e2d}"];
+    for index in 1..sorted.len() {
+        let earlier = sorted[index - 1];
+        let later = sorted[index];
+        test::expect(order::compareNames(earlier, later) == .Less).?;
+        test::expect(order::compareNames(later, earlier) == .Greater).?;
+    }
+    test::expect(order::compareNames(b"same", b"same") == .Equal)
+}
+
+/// Sizes print in GNU tree's columns: eleven digits for bytes, four columns
+/// with a binary unit for `-h`.
+fun formatsSizes() test::Error!() {
+    // (size, human-readable, text)
+    let cases: [(u64, bool, &[u8]); 10] = [
+        (0, false, b"[          0]"),
+        (1234, false, b"[       1234]"),
+        (0, true, b"[   0]"),
+        (1023, true, b"[1023]"),
+        (1024, true, b"[1.0K]"),
+        (1536, true, b"[1.5K]"),
+        // Rounds to the nearest tenth, then drops the fraction at ten.
+        (10 * 1024, true, b"[ 10K]"),
+        (2000000, true, b"[1.9M]"),
+        (5 * 1024 * 1024 * 1024, true, b"[5.0G]"),
+        (18446744073709551615, true, b"[ 16E]"),
+    ];
+    for &(size, human, expected) in &cases[..] {
+        let mut buffer: [u8; format::sizeFieldCapacity] = [0; format::sizeFieldCapacity];
+        test::expect(format::sizeField(size, human, &mut buffer[..]).equals(expected)).?;
+    }
+    let mut digits: [u8; format::decimalCapacity] = [0; format::decimalCapacity];
+    let largest = format::decimal(18446744073709551615, &mut digits[..]);
+    test::expect(largest.equals(b"18446744073709551615"))
+}
+
+/// Parses `args` and returns the options of a run.
+@[trackCaller]
+fun parsedOptions(args: &[&[u8]], allocator: &mut mem::Allocator) test::Error!Options {
+    let mut roots: std::ArrayList[&[u8]] = .init();
+    defer _ = roots.deinit(allocator);
+    match options::parse(args, &mut roots, allocator).? {
+        .Run(parsed) => !parsed,
+        _ => {
+            test::fail().?;
+            !Options::init()
+        },
+    }
+}
+
+/// Short flags cluster, a flag that takes a value takes the rest of its
+/// cluster or the next argument, and `--` ends the options.
+fun parsesCommandLines() test::Error!() {
+    let mut page: mem::PageAllocator = .init();
+    let mut allocator: mem::GeneralPurposeAllocator = .init(page);
+    defer _ = allocator.deinit();
+
+    let clustered = parsedOptions([b"-adL3"], allocator).?;
+    test::expect(clustered.all and clustered.dirsOnly).?;
+    test::expectEqual(clustered.maxLevel, ?3usize).?;
+
+    let separate = parsedOptions(
+        [b"-L", b"12", b"-I", b"*.o|target", b"--charset=ascii"],
+        allocator,
+    ).?;
+    test::expectEqual(separate.maxLevel, ?12usize).?;
+    test::expect(separate.exclude.isPresent()).?;
+    test::expect(separate.charset == .Ascii).?;
+
+    let mut roots: std::ArrayList[&[u8]] = .init();
+    defer _ = roots.deinit(allocator);
+    _ = options::parse([b"one", b"--", b"-a", b"-"], &mut roots, allocator).?;
+    test::expectEqual(roots.len(), 3usize).?;
+    test::expect(roots.asSlice()[1].equals(b"-a")).?;
+    test::expect(roots.asSlice()[2].equals(b"-")).?;
+
+    let help = options::parse([b"-a", b"--help"], &mut roots, allocator).?;
+    test::expect(match help { .Help => true, _ => false })
+}
+
+/// Each kind of bad command line is rejected with the argument at fault.
+fun rejectsBadCommandLines() test::Error!() {
+    let mut page: mem::PageAllocator = .init();
+    let mut allocator: mem::GeneralPurposeAllocator = .init(page);
+    defer _ = allocator.deinit();
+    let mut roots: std::ArrayList[&[u8]] = .init();
+    defer _ = roots.deinit(allocator);
+
+    let unknown = test::expectError(options::parse([b"-aZ"], &mut roots, allocator)).?;
+    test::expect(match unknown { .UnknownOption(_) => true, _ => false }).?;
+    let missing = test::expectError(options::parse([b"-L"], &mut roots, allocator)).?;
+    test::expect(match missing { .MissingValue(_) => true, _ => false }).?;
+    // Zero, signs, and overflow are not levels.
+    let levels: [&[u8]; 4] = [b"0", b"-1", b"x", b"99999999999999999999999"];
+    for &level in &levels[..] {
+        let invalid = test::expectError(options::parse([b"-L", level], &mut roots, allocator)).?;
+        test::expect(match invalid { .InvalidLevel(_) => true, _ => false }).?;
+    }
+    let latin = options::parse([b"--charset", b"latin1"], &mut roots, allocator);
+    let charset = test::expectError(latin).?;
+    test::expect(match charset { .InvalidCharset(_) => true, _ => false }).?;
+    // A flag that takes no value rejects one.
+    let valued = test::expectError(options::parse([b"--noreport=1"], &mut roots, allocator)).?;
+    test::expect(match valued { .UnknownOption(_) => true, _ => false })
+}
+
+/// Hidden entries, `-d`, `-I`, and `-P` decide which entries are listed; a
+/// symlink to a directory is a leaf that `-P` filters like a file.
+fun filtersEntries() test::Error!() {
+    let plain: Filter = .{
+        all: false,
+        dirsOnly: false,
+        include: null,
+        exclude: null,
+        ignoreCase: false,
+        wantSize: false,
+    };
+    test::expect(plain.keeps(b"a", .File, false, false)).?;
+    test::expect(not plain.keeps(b".git", .Directory, true, false)).?;
+    // The platform's hidden mark hides as a leading dot does.
+    test::expect(not plain.keeps(b"desktop.ini", .File, false, true)).?;
+
+    let mut all = plain;
+    all.all = true;
+    test::expect(all.keeps(b".git", .Directory, true, false)).?;
+    test::expect(all.keeps(b"desktop.ini", .File, false, true)).?;
+
+    let mut dirs = plain;
+    dirs.dirsOnly = true;
+    test::expect(dirs.keeps(b"src", .Directory, true, false)).?;
+    test::expect(dirs.keeps(b"link", .Symlink, true, false)).?;
+    test::expect(not dirs.keeps(b"a.c", .File, false, false)).?;
+
+    let mut include = plain;
+    include.include = ?b"*.c";
+    test::expect(include.keeps(b"a.c", .File, false, false)).?;
+    test::expect(not include.keeps(b"a.h", .File, false, false)).?;
+    test::expect(include.keeps(b"src", .Directory, true, false)).?;
+    test::expect(not include.keeps(b"srclink", .Symlink, true, false)).?;
+
+    let mut exclude = plain;
+    exclude.exclude = ?b"target|*.o";
+    test::expect(not exclude.keeps(b"target", .Directory, true, false)).?;
+    test::expect(not exclude.keeps(b"x.o", .File, false, false)).?;
+    test::expect(exclude.keeps(b"x.c", .File, false, false))
+}
+
+/// The fixture the walks below list lives under `build/unit-fixture`,
+/// relative to the package root, where suites run.
+static fixtureRoot = b"build/unit-fixture/fx";
+
+/// Calls `visit` with each directory of the fixture, parents first, or children first when
+/// `childrenFirst` is set. The paths live in this call: `visit` must not keep them.
+fun eachFixtureDir(childrenFirst: bool, visit: &Fun(&[char]) ()) () {
+    let dirs: [&[char]; 4] = [
+        "build/unit-fixture",
+        "build/unit-fixture/fx",
+        "build/unit-fixture/fx/A",
+        "build/unit-fixture/fx/empty",
+    ];
+    if childrenFirst {
+        for &dir in (&dirs[..]).iter().rev() {
+            visit(dir);
+        }
+    } else {
+        for &dir in &dirs[..] {
+            visit(dir);
+        }
+    }
+}
+
+/// Calls `visit` with each file of the fixture and its size.
+fun eachFixtureFile(visit: &Fun(&[char], u64) ()) () {
+    let files: [(&[char], u64); 4] = [
+        ("build/unit-fixture/fx/b.txt", 3),
+        ("build/unit-fixture/fx/A/z.c", 0),
+        ("build/unit-fixture/fx/A/y.h", 1),
+        ("build/unit-fixture/fx/.hidden", 0),
+    ];
+    for &(path, size) in &files[..] {
+        visit(path, size);
+    }
+}
+
+/// Creates the fixture, replacing what an interrupted run left. It is created
+/// once for the suite: on Windows a directory deleted moments ago may still be
+/// pending deletion, and cannot be created again until it is gone.
+fun createFixture() test::Error!() {
+    removeFixture();
+    let cwd = Dir::cwd().?;
+    let mut failed = false;
+    eachFixtureDir(false, \[&cwd, &mut failed] path -> {
+        if not createDir(cwd, path) {
+            failed.* = true;
+        }
+    });
+    eachFixtureFile(\[&cwd, &mut failed] path, size -> {
+        if not createFile(cwd, path, size) {
+            failed.* = true;
+        }
+    });
+    test::expect(not failed)
+}
+
+/// Whether the directory `path` could be created or already exists.
+fun createDir(cwd: &Dir, path: &[char]) bool {
+    if RelativePathView::fromText(path) is !view {
+        match cwd.createDir(view, CreateDirOptions::init()) {
+            !() => return true,
+            .System { operation: _, cause: .AlreadyExists }! => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Whether the file `path` could be created or overwritten with `size` bytes.
+fun createFile(cwd: &Dir, path: &[char], size: u64) bool {
+    let view = if RelativePathView::fromText(path) is !view { view } else {
+        return false;
+    };
+    // `init()` truncates and creates; `writeOnly()` opens an existing file
+    // for writing so it can be truncated, covering the re-run case.
+    let mut file = if cwd.createFile(view, CreateOptions::init()) is !file {
+        file
+    } else if cwd.openFile(view, OpenOptions::writeOnly()) is !file {
+        file
+    } else {
+        return false;
+    };
+    let sized = if file.truncate(size) is !() { true } else { false };
+    _ = file.close();
+    sized
+}
+
+/// Removes the fixture; what is already gone is not an error.
+fun removeFixture() () {
+    let cwd = if Dir::cwd() is !dir { dir } else {
+        return;
+    };
+    eachFixtureFile(\[&cwd] path, _ -> {
+        if RelativePathView::fromText(path) is !view {
+            _ = cwd.deleteFile(view);
+        }
+    });
+    // Children before their parents.
+    eachFixtureDir(true, \[&cwd] path -> {
+        if RelativePathView::fromText(path) is !view {
+            _ = cwd.deleteDir(view);
+        }
+    });
+}
+
+/// Walks `top` with the options `args` selects into `buffer`, and returns
+/// the text and whether `top` could be listed.
+@[trackCaller]
+fun walked(
+    args: &[&[u8]],
+    top: &[u8],
+    buffer: &mut [u8],
+    allocator: &mut mem::Allocator,
+) test::Error!(usize, bool) {
+    let config = parsedOptions(args, allocator).?;
+    let mut writer = io::FixedBufferWriter::init(buffer);
+    let mut walker: Walker[io::FixedBufferWriter] = .init(config, &mut writer, allocator);
+    defer _ = walker.deinit();
+    let listed = walker.tree(top).?;
+    if config.report {
+        walker.writeReport().?;
+    }
+    !(writer.written().len(), listed)
+}
+
+/// Whole walks of the fixture, which `main` creates: order, filters, paths,
+/// sizes, and the closing report.
+fun walksFixture() test::Error!() {
+    let mut page: mem::PageAllocator = .init();
+    let mut allocator: mem::GeneralPurposeAllocator = .init(page);
+    defer _ = allocator.deinit();
+
+    // (arguments, output)
+    let cases: [(&[&[u8]], &[u8]); 8] = [
+        (
+            [],
+            b"build/unit-fixture/fx\n"
+                b"\u{251c}\u{2500}\u{2500} A\n"
+                b"\u{2502}   \u{251c}\u{2500}\u{2500} y.h\n"
+                b"\u{2502}   \u{2514}\u{2500}\u{2500} z.c\n"
+                b"\u{251c}\u{2500}\u{2500} b.txt\n"
+                b"\u{2514}\u{2500}\u{2500} empty\n"
+                b"\n2 directories, 3 files\n",
+        ),
+        (
+            [b"-a", b"--charset=ascii"],
+            b"build/unit-fixture/fx\n"
+                b"|-- .hidden\n"
+                b"|-- A\n"
+                b"|   |-- y.h\n"
+                b"|   `-- z.c\n"
+                b"|-- b.txt\n"
+                b"`-- empty\n"
+                b"\n2 directories, 4 files\n",
+        ),
+        (
+            [b"-d", b"--charset", b"ascii"],
+            b"build/unit-fixture/fx\n|-- A\n`-- empty\n\n2 directories\n",
+        ),
+        (
+            [b"-P", b"*.c", b"--charset=ascii"],
+            b"build/unit-fixture/fx\n"
+                b"|-- A\n"
+                b"|   `-- z.c\n"
+                b"`-- empty\n"
+                b"\n2 directories, 1 file\n",
+        ),
+        // Directories first, each group reversed.
+        (
+            [b"-r", b"--dirsfirst", b"--noreport", b"--charset=ascii"],
+            b"build/unit-fixture/fx\n"
+                b"|-- empty\n"
+                b"|-- A\n"
+                b"|   |-- z.c\n"
+                b"|   `-- y.h\n"
+                b"`-- b.txt\n",
+        ),
+        // A root typed with `/` keeps `/` in full paths on every platform.
+        (
+            [b"-f", b"-L", b"1", b"--noreport", b"--charset=ascii"],
+            b"build/unit-fixture/fx\n"
+                b"|-- build/unit-fixture/fx/A\n"
+                b"|-- build/unit-fixture/fx/b.txt\n"
+                b"`-- build/unit-fixture/fx/empty\n",
+        ),
+        (
+            [b"-s", b"-I", b"A|empty", b"--noreport"],
+            b"build/unit-fixture/fx\n\u{2514}\u{2500}\u{2500} [          3]  b.txt\n",
+        ),
+        (
+            [b"-iF", b"--noreport"],
+            b"build/unit-fixture/fx\nA/\ny.h\nz.c\nb.txt\nempty/\n",
+        ),
+    ];
+    let mut buffer: [u8; 1024] = [0; 1024];
+    for &(args, expected) in &cases[..] {
+        let (len, listed) = walked(args, fixtureRoot, &mut buffer[..], allocator).?;
+        test::expect(listed).?;
+        test::expect((&buffer[0..len]).equals(expected)).?;
+    }
+    !()
+}
+
+/// In the fixture, a file given as a root is listed as itself, and a missing root is
+/// reported on its own line and fails.
+fun walksOddRoots() test::Error!() {
+    let mut page: mem::PageAllocator = .init();
+    let mut allocator: mem::GeneralPurposeAllocator = .init(page);
+    defer _ = allocator.deinit();
+    let mut buffer: [u8; 256] = [0; 256];
+
+    let file = b"build/unit-fixture/fx/b.txt";
+    let (fileLen, fileListed) = walked([], file, &mut buffer[..], allocator).?;
+    test::expect(fileListed).?;
+    let fileTree = b"build/unit-fixture/fx/b.txt\n\n0 directories, 1 file\n";
+    test::expect((&buffer[0..fileLen]).equals(fileTree)).?;
+
+    let (missingLen, missingListed) = walked(
+        [b"--noreport"],
+        b"build/unit-fixture/missing",
+        &mut buffer[..],
+        allocator,
+    ).?;
+    test::expect(not missingListed).?;
+    test::expect((&buffer[0..missingLen]).equals(b"build/unit-fixture/missing  [not found]\n"))
+}
+
+pub fun main(init: process::Init) process::ExitCode!() {
+    _ = init;
+    let cases: [test::Case; 8] = [
+        .init("wildcard patterns", matchesPatterns),
+        .init("name order", ordersNames),
+        .init("size columns", formatsSizes),
+        .init("command lines", parsesCommandLines),
+        .init("bad command lines", rejectsBadCommandLines),
+        .init("entry filters", filtersEntries),
+        .init("walks of the fixture", walksFixture),
+        .init("odd roots", walksOddRoots),
+    ];
+    if createFixture() is error! {
+        _ = io::debug("fixture: {}\n", [error]);
+        return process::ExitCode(1)!;
+    }
+    let summary = test::Runner::init(cases).runWith(&mut \result -> {
+        if result.error() is ?cause {
+            _ = io::debug("{}: {}\n", [result.name(), cause]);
+        }
+    });
+    removeFixture();
+    if not summary.isSuccessful() {
+        return process::ExitCode(1)!;
+    }
+    !()
+}

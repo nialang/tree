@@ -1,0 +1,135 @@
+// The order in which the entries of one directory are printed.
+//
+// Names compare without regard to ASCII case, so `Makefile` sorts among the
+// `m`s, with a byte comparison breaking ties so the order is total. Sorting
+// is a stable merge sort over a scratch array the caller keeps, which halves
+// the comparisons of std's in-place sorts; comparisons dominate for large
+// directories because each one walks two names.
+
+using std::cmp;
+using root::entry::Entry;
+
+/// How entries are ordered.
+pub struct Order {
+    /// Whether to sort at all; unsorted entries keep the directory's order.
+    sorted: bool,
+    reverse: bool,
+    dirsFirst: bool,
+}
+
+/// Runs shorter than this are sorted by insertion before merging.
+const runLen: usize = 16;
+
+/// Compares two names: ASCII case folded first, then the exact bytes.
+pub fun compareNames(a: &[u8], b: &[u8]) cmp::Ordering {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut tie = cmp::Ordering::Equal;
+    for index in 0..shared {
+        let x = a[index];
+        let y = b[index];
+        if x != y {
+            let foldedX = foldByte(x);
+            let foldedY = foldByte(y);
+            if foldedX != foldedY {
+                return if foldedX < foldedY { .Less } else { .Greater };
+            }
+            if tie == .Equal {
+                tie = if x < y { .Less } else { .Greater };
+            }
+        }
+    }
+    if a.len() != b.len() {
+        return if a.len() < b.len() { .Less } else { .Greater };
+    }
+    tie
+}
+
+fun foldByte(byte: u8) u8 {
+    if byte >= b'A' and byte <= b'Z' { byte + 32 } else { byte }
+}
+
+/// Whether `a` is printed before `b` under `order`.
+fun before(a: &Entry, b: &Entry, names: &[u8], order: Order) bool {
+    if order.dirsFirst and a.isDir != b.isDir {
+        return a.isDir;
+    }
+    let result = compareNames(a.name(names), b.name(names));
+    if order.reverse { result == .Greater } else { result == .Less }
+}
+
+/// Sorts `entries` by `order`; `scratch` must be at least as long.
+pub fun sortEntries(entries: &mut [Entry], scratch: &mut [Entry], names: &[u8], order: Order) () {
+    if not order.sorted or entries.len() < 2 {
+        return;
+    }
+    let count = entries.len();
+
+    // Sort short runs in place by insertion.
+    let mut runStart: usize = 0;
+    while runStart < count {
+        let runEnd = if count - runStart < runLen { count } else { runStart + runLen };
+        for index in (runStart + 1)..runEnd {
+            let value = entries[index];
+            let mut hole = index;
+            while hole > runStart and before(&value, &entries[hole - 1], names, order) {
+                entries[hole] = entries[hole - 1];
+                hole -= 1;
+            }
+            entries[hole] = value;
+        }
+        runStart = runEnd;
+    }
+
+    // Merge runs of doubling width, alternating between the two arrays.
+    let mut width = runLen;
+    let mut inScratch = false;
+    while width < count {
+        if inScratch {
+            mergePass(&scratch[0..count], &mut entries[0..count], width, names, order);
+        } else {
+            mergePass(&entries[0..count], &mut scratch[0..count], width, names, order);
+        }
+        inScratch = not inScratch;
+        width *= 2;
+    }
+    if inScratch {
+        for index in 0..count {
+            entries[index] = scratch[index];
+        }
+    }
+}
+
+/// Merges each pair of adjacent `width`-long runs of `from` into `to`.
+fun mergePass(from: &[Entry], to: &mut [Entry], width: usize, names: &[u8], order: Order) () {
+    let count = from.len();
+    let mut start: usize = 0;
+    while start < count {
+        let middle = if count - start < width { count } else { start + width };
+        let end = if count - middle < width { count } else { middle + width };
+        let mut left = start;
+        let mut right = middle;
+        let mut out = start;
+        while left < middle and right < end {
+            // Taking from the right only when strictly before keeps it stable.
+            if before(&from[right], &from[left], names, order) {
+                to[out] = from[right];
+                right += 1;
+            } else {
+                to[out] = from[left];
+                left += 1;
+            }
+            out += 1;
+        }
+        while left < middle {
+            to[out] = from[left];
+            left += 1;
+            out += 1;
+        }
+        while right < end {
+            to[out] = from[right];
+            right += 1;
+            out += 1;
+        }
+        start = end;
+    }
+}
